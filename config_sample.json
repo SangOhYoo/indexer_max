@@ -15,15 +15,17 @@
   },
   "ollama": {
     "hosts": [
-      "http://127.0.0.1:11434", 
-      "http://127.0.0.1:11435"
+      "http://127.0.0.1:8082",
+      "http://127.0.0.1:8083"
     ]
   },
   "settings": {
     "table_prefix": "g5_write_",
     "chunk_size": 3000,
-    "overlap": 100,
-    "batch_size": 30,
-    "concurrency": 32
-  }
+    "overlap": 200,
+    "batch_size": 50,
+    "concurrency": 48,
+    "backup_chunk_interval": 500000
+  },
+  "backend": "llamacpp"
 }

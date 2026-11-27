@@ -45,7 +45,7 @@ IF NOT EXIST "venv" (
 echo.
 echo  [RUN] 듀얼 GPU 인덱서를 실행합니다...
 echo  --------------------------------------------------------
-python indexer_max.py
+python indexer_max.py %*
 
 :: 3. 종료 방지
 echo.

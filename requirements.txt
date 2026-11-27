@@ -6,3 +6,4 @@ beautifulsoup4
 lxml
 cryptography
 psutil
+nvidia-ml-py
