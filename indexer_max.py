@@ -1243,12 +1243,12 @@ async def smart_optimize_manticore(pool_manticore, force_optimize=False, skip_op
                 disk_chunks = int(status_map.get('disk_chunks', 0) or 0)
                 killed_ratio = (killed_docs / indexed_docs) if indexed_docs > 0 else 0.0
 
-                should_optimize = (
+                need_deep_clean = (
                     force_optimize
                     or killed_docs >= 50000
                     or killed_ratio >= 0.05
-                    or disk_chunks > 12
                 )
+                should_optimize = need_deep_clean or (disk_chunks > 12)
 
                 if not should_optimize:
                     print(
@@ -1258,13 +1258,17 @@ async def smart_optimize_manticore(pool_manticore, force_optimize=False, skip_op
                     )
                     return
 
+                # 삭제 문서 대청소(>=5만건, >=5%, 또는 --optimize) 시에는 cutoff=1로 전체 병합하여 삭제 문서를 0건으로 물리 제거,
+                # 단순 청크 파편화(>12개) 시에는 cutoff=6으로 작은 청크들만 병합
+                target_cutoff = 1 if need_deep_clean else 6
+                mode_label = "전체 대청소" if target_cutoff == 1 else "청크 병합"
                 print(
-                    f"\n🚀 [Optimize] 조건 충족 "
+                    f"\n🚀 [Optimize - {mode_label}] 조건 충족 "
                     f"(청크: {disk_chunks}개, 삭제 문서: {killed_docs:,}건 [{killed_ratio * 100:.1f}%]). "
-                    f"OPTIMIZE TABLE 실행 중 (cutoff=8)..."
+                    f"OPTIMIZE TABLE 실행 중 (cutoff={target_cutoff})..."
                 )
-                await cur.execute(f"OPTIMIZE TABLE {MANTICORE_INDEX} OPTION cutoff=8")
-                print("✅ [Optimize] Manticore 인덱스 최적화 요청 완료.")
+                await cur.execute(f"OPTIMIZE TABLE {MANTICORE_INDEX} OPTION cutoff={target_cutoff}")
+                print("✅ [Optimize] Manticore 백그라운드 인덱스 최적화 요청 완료.")
     except Exception as opt_err:
         print(f"⚠️ [Optimize Warning] 인덱스 상태 확인/최적화 실패: {opt_err}")
 
