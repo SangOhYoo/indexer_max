@@ -514,18 +514,7 @@ def validate_date(date_str, is_end_date=False):
 # ==============================================================================
 # 3. Manticore 및 GPU 임베딩 핵심 로직 (Async)
 # ==============================================================================
-async def check_and_create_table(pool_manticore):
-    print(f"🔍 Checking Manticore table: '{MANTICORE_INDEX}'...")
-    async with pool_manticore.acquire() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(f"SHOW TABLES LIKE '{MANTICORE_INDEX}'")
-            result = await cur.fetchone()
-            if result:
-                print(f"✅ Table '{MANTICORE_INDEX}' already exists.")
-                return
-
-            print(f"⚠️ Table '{MANTICORE_INDEX}' not found. Creating with optimized schema...")
-            create_sql = f"""CREATE TABLE {MANTICORE_INDEX} (
+MANTICORE_SCHEMA_BODY = """(
                 title       text stored,
                 content     text stored,
                 author      text stored,
@@ -542,22 +531,121 @@ async def check_and_create_table(pool_manticore):
                 embedding   float_vector knn_type='hnsw' knn_dims='1024' hnsw_similarity='COSINE' hnsw_m='8' hnsw_ef_construction='64' quantization='8bit'
             ) rt_mem_limit='128M' access_blob_attrs='mmap' access_plain_attrs='mmap' min_prefix_len='2' min_infix_len='2' html_strip='1' ngram_len='2' ngram_chars='cjk'"""
 
+async def _create_manticore_pool():
+    return await aiomysql.create_pool(
+        host=MANTICORE_CONFIG['host'], port=MANTICORE_CONFIG['port'],
+        user=MANTICORE_CONFIG['user'], password=MANTICORE_CONFIG['password'],
+        db=MANTICORE_CONFIG['db'], autocommit=True,
+        pool_recycle=1800, minsize=4, maxsize=12
+    )
+
+async def _auto_repair_wsl_manticore_table(cur):
+    """
+    Windows/WSL 비정상 종료 등으로 idx_novel.ram 이 0바이트로 잘려
+    Manticore가 테이블 로드를 거부(directory is not empty / ram-chunks length overflow)할 때 자동 복구합니다.
+    """
+    wsl_idx_dir = f"/var/lib/manticore/data/{MANTICORE_INDEX}"
+    wsl_meta = f"{wsl_idx_dir}/{MANTICORE_INDEX}.meta"
+    wsl_ram = f"{wsl_idx_dir}/{MANTICORE_INDEX}.ram"
+
+    check_cmd = f"test -s {wsl_meta} && stat -c '%s' {wsl_ram} 2>/dev/null || echo 'MISSING'"
+    probe = subprocess.run(['wsl', '-u', 'root', 'bash', '-c', check_cmd], capture_output=True, text=True, timeout=10)
+    ram_stat = probe.stdout.strip()
+
+    # Case 1: .meta 는 정상 존재하고 .ram 만 0바이트(또는 누락)인 경우 → 빈 .ram 헤더 자동 복원
+    if ram_stat in ('0', 'MISSING'):
+        print(f"🛠️ [Auto-Repair] '{MANTICORE_INDEX}.ram' 손상(0 byte) 감지! 디스크 청크 보존 상태로 자동 복구를 시작합니다...")
+        tpl_table = "_idx_ram_tpl"
+        await cur.execute(f"DROP TABLE IF EXISTS {tpl_table}")
+        await cur.execute(f"CREATE TABLE {tpl_table} {MANTICORE_SCHEMA_BODY}")
+        await cur.execute(f"FLUSH RAMCHUNK {tpl_table}")
+
+        repair_script = (
+            f"cp /var/lib/manticore/data/{tpl_table}/{tpl_table}.ram /tmp/_valid_empty.ram && "
+            f"cp {wsl_meta} /tmp/_meta_backup.meta"
+        )
+        subprocess.run(['wsl', '-u', 'root', 'bash', '-c', repair_script], check=True, timeout=15)
+        await cur.execute(f"DROP TABLE IF EXISTS {tpl_table}")
+
+        restart_script = (
+            f"(searchd --stopwait || service manticore stop) && sleep 2 && "
+            f"cp /tmp/_meta_backup.meta {wsl_meta} && "
+            f"cp /tmp/_valid_empty.ram {wsl_ram} && "
+            f"chown manticore:manticore {wsl_ram} {wsl_meta} /var/lib/manticore/data/manticore.json && "
+            f"chmod 600 {wsl_ram} {wsl_meta} && "
+            f"(service manticore start || searchd) && sleep 3"
+        )
+        subprocess.run(['wsl', '-u', 'root', 'bash', '-c', restart_script], check=True, timeout=60)
+        return "RESTARTED"
+
+    # Case 2: 테이블 파일은 정상이나 manticore.json 에만 미등록된 경우 → 외부 스테이징 경로로 이동 후 IMPORT TABLE
+    staging_dir = f"/var/lib/manticore/{MANTICORE_INDEX}_import_staging"
+    print(f"🛠️ [Auto-Repair] 스테이징 경로 이동 후 IMPORT TABLE 복구를 시도합니다...")
+    subprocess.run(
+        ['wsl', '-u', 'root', 'bash', '-c', f"rm -rf {staging_dir} && mv {wsl_idx_dir} {staging_dir}"],
+        check=True, timeout=15
+    )
+    try:
+        await cur.execute(f"IMPORT TABLE {MANTICORE_INDEX} FROM '{staging_dir}'")
+        subprocess.run(['wsl', '-u', 'root', 'bash', '-c', f"rm -rf {staging_dir}"], capture_output=True, timeout=15)
+        return "IMPORTED"
+    except Exception:
+        # 실패 시 원본 폴더 원상복구
+        subprocess.run(
+            ['wsl', '-u', 'root', 'bash', '-c', f"if [ -d {staging_dir} ] && [ ! -d {wsl_idx_dir} ]; then mv {staging_dir} {wsl_idx_dir}; fi"],
+            capture_output=True, timeout=15
+        )
+        raise
+
+async def check_and_create_table(pool_manticore):
+    print(f"🔍 Checking Manticore table: '{MANTICORE_INDEX}'...")
+    need_pool_refresh = False
+    async with pool_manticore.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(f"SHOW TABLES LIKE '{MANTICORE_INDEX}'")
+            result = await cur.fetchone()
+            if result:
+                print(f"✅ Table '{MANTICORE_INDEX}' already exists.")
+                return pool_manticore
+
+            print(f"⚠️ Table '{MANTICORE_INDEX}' not found. Creating with optimized schema...")
+            create_sql = f"CREATE TABLE {MANTICORE_INDEX} {MANTICORE_SCHEMA_BODY}"
+
             try:
                 await cur.execute(create_sql)
                 print(f"🎉 Table '{MANTICORE_INDEX}' successfully created!")
+                return pool_manticore
             except Exception as e:
                 err_msg = str(e)
                 if "directory is not empty" in err_msg:
-                    print(f"⚠️ Directory exists but table is not registered. Attempting to RECOVER (IMPORT)...")
+                    print(f"⚠️ Directory exists but table is not loaded. Attempting automatic WSL recovery...")
                     try:
-                        import_sql = f"IMPORT TABLE {MANTICORE_INDEX} FROM '{MANTICORE_INDEX}'"
-                        await cur.execute(import_sql)
-                        print(f"✅ Success! Table '{MANTICORE_INDEX}' recovered from existing data.")
-                        return
+                        mode = await _auto_repair_wsl_manticore_table(cur)
+                        if mode == "RESTARTED":
+                            need_pool_refresh = True
+                        else:
+                            print(f"✅ Success! Table '{MANTICORE_INDEX}' recovered via IMPORT.")
+                            return pool_manticore
                     except Exception as import_err:
-                        print(f"❌ Recovery failed: {import_err}")
-                print(f"❌ Failed to create or recover table: {e}")
-                raise RuntimeError(f"Manticore table setup failed: {e}")
+                        print(f"❌ Automatic recovery failed: {import_err}")
+                if not need_pool_refresh:
+                    print(f"❌ Failed to create or recover table: {e}")
+                    raise RuntimeError(f"Manticore table setup failed: {e}")
+
+    if need_pool_refresh:
+        pool_manticore.close()
+        await pool_manticore.wait_closed()
+        pool_manticore = await _create_manticore_pool()
+        async with pool_manticore.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(f"SHOW TABLES LIKE '{MANTICORE_INDEX}'")
+                if await cur.fetchone():
+                    await cur.execute(f"SELECT COUNT(*) FROM {MANTICORE_INDEX}")
+                    cnt = (await cur.fetchone())[0]
+                    print(f"✅ Success! Table '{MANTICORE_INDEX}' automatically repaired and loaded ({cnt:,} chunks intact)!")
+                    return pool_manticore
+        raise RuntimeError(f"Manticore table '{MANTICORE_INDEX}' still unavailable after auto-repair.")
+    return pool_manticore
 
 class OllamaHealthTracker:
     def __init__(self, hosts):
@@ -1504,12 +1592,7 @@ async def main():
         **DB_CONFIG, autocommit=True, pool_recycle=1800,
         minsize=5, maxsize=20
     )
-    pool_manticore = await aiomysql.create_pool(
-        host=MANTICORE_CONFIG['host'], port=MANTICORE_CONFIG['port'],
-        user=MANTICORE_CONFIG['user'], password=MANTICORE_CONFIG['password'],
-        db=MANTICORE_CONFIG['db'], autocommit=True,
-        pool_recycle=1800, minsize=4, maxsize=12
-    )
+    pool_manticore = await _create_manticore_pool()
     print(f"✅ DB Connected. (CPU Workers: {args.workers})")
 
     process_pool = ProcessPoolExecutor(max_workers=args.workers) if args.workers > 1 else None
@@ -1520,7 +1603,7 @@ async def main():
     diff_tasks = []
 
     try:
-        await check_and_create_table(pool_manticore)
+        pool_manticore = await check_and_create_table(pool_manticore)
 
         connector = aiohttp.TCPConnector(
             limit=64,
